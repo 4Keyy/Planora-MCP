@@ -1,5 +1,7 @@
 # Planora MCP
 
+[![MCP checks](https://github.com/4Keyy/Planora-MCP/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/4Keyy/Planora-MCP/actions/workflows/ci.yml)
+
 **Официальный MCP-сервер [Planora](https://github.com/4Keyy/Planora)** · [Подключение в Windows](#windows) · [Инструменты](#инструменты) · [Авторство Dot](integration/README.md) · [Безопасность](SECURITY.md)
 
 Версия 0.2.0. Сервер [Model Context Protocol](https://modelcontextprotocol.io/) для задач, категорий, фокуса и обсуждений Planora. При полном наборе прав доступны 34 инструмента. Установка в Windows включает 29. Удаление и смена аудитории требуют отдельных разрешений. Запросы проходят через API Planora с правами одного подключённого пользователя.
