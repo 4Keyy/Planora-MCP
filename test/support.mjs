@@ -67,7 +67,7 @@ export async function setup(t, settings = {}) {
       if (state.override?.(call, send, res)) return;
       if (path === categories) {
         if (req.method === "GET") return send({ isSuccess: true, value: state.categories });
-        const c = { id: randomUUID(), ...body };
+        const c = { id: randomUUID(), userId: user, ...body };
         state.categories.push(c);
         return send({ success: true, data: c }, 201);
       }
@@ -78,6 +78,7 @@ export async function setup(t, settings = {}) {
           {
             id: randomUUID(),
             authorId: user,
+            todoItemId: path.slice(comments.length).split("/")[1],
             revision: 0,
             agent: { id: "planora.dot", verified: true, requestedById: user },
           },
@@ -100,6 +101,8 @@ export async function setup(t, settings = {}) {
         if (req.method === "PUT" && item) return send(Object.assign(item, body));
         if (req.method === "DELETE") return send(null, 204);
         const child = task({ ...body, parentTodoId: id ?? null });
+        if (body?.priority)
+          child.priority = ["", "VeryLow", "Low", "Medium", "High", "Urgent"][body.priority];
         state.tasks.push(child);
         return send(child, 201);
       }

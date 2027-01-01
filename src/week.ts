@@ -1,6 +1,20 @@
 import { z } from "zod";
 import { categories, Failure, guid, todos, type Json, type Session } from "./gateway.js";
 import { digest, Journal } from "./journal.js";
+import {
+  normalize,
+  owned,
+  privateRoot,
+  priorityLabels,
+  readSubtasks,
+  row,
+  state,
+  visibleOwned,
+  windowFields,
+  windowOf,
+  type Row,
+} from "./inventory.js";
+const byName = (s: string, t: string) => normalize(s) === normalize(t);
 
 export const text = (max: number) =>
   z
@@ -43,47 +57,6 @@ export const week = z.strictObject({
 });
 
 type Week = z.infer<typeof week>;
-const row = z.object({
-  id: guid,
-  userId: z.guid().toLowerCase(),
-  title: z.string(),
-  status: z.string(),
-  hidden: z.boolean(),
-  parentTodoId: guid.nullish(),
-  categoryId: guid.nullish(),
-  updatedAt: z.string().nullish(),
-  isPublic: z.boolean(),
-  hasSharedAudience: z.boolean().nullable(),
-  sharedWithUserIds: z.array(guid),
-  createdAt: z.string().optional(),
-  completedAt: z.string().nullish(),
-  actualDate: z.string().nullish(),
-});
-type Row = z.infer<typeof row>;
-const page = z.object({ items: z.array(row), totalCount: z.int().nonnegative() });
-const normalize = (s: string) => s.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
-const byName = (s: string, t: string) => normalize(s) === normalize(t);
-const state = (s: string) => s.replaceAll(" ", "").toLowerCase();
-const privateRoot = (r: Row) =>
-  !r.hidden && !r.parentTodoId && !r.isPublic && r.hasSharedAudience === false && !r.sharedWithUserIds.length;
-
-async function owned(api: Session, includeSubtasks = false) {
-  const found = new Map<string, Row>();
-  let total: number | undefined;
-  for (let i = 1; i <= 100; i++) {
-    const current = page.parse(await api.get(todos, { pageNumber: i, pageSize: 50, includeSubtasks }));
-    total ??= current.totalCount;
-    if (total !== current.totalCount) throw new Failure("TASK_LIST_CHANGED");
-    for (const item of current.items) {
-      if (found.has(item.id)) throw new Failure("TASK_LIST_CHANGED");
-      found.set(item.id, item);
-    }
-    if (found.size === total) return [...found.values()].filter((item) => item.userId === api.user.id);
-    if (!current.items.length) break;
-  }
-  throw new Failure("INCOMPLETE_TASK_LIST");
-}
-
 type Step = {
   kind: "category" | "task" | "subtask" | "update";
   ref: string;
@@ -91,23 +64,20 @@ type Step = {
   category?: string;
   body: Json;
   expected?: string;
-  before?: string;
+  expectedParent?: string;
 };
 
 export const reviewQuery = z.strictObject({
   from: day,
-  limit: z.int().min(1).max(100).default(50),
-  offset: z.int().min(0).default(0),
+  ...windowFields,
 });
 
 export async function review(api: Session, args: z.infer<typeof reviewQuery>) {
   const untilExclusive = new Date(Date.parse(args.from) + 7 * 86400000).toISOString().slice(0, 10);
   const local = new Intl.DateTimeFormat("sv-SE", { timeZone: api.zone });
-  const visible = (await owned(api, true)).filter((r) => !r.hidden);
-  const parents = new Map(visible.filter((r) => !r.parentTodoId).map((r) => [r.id, r]));
+  const { visible, parents } = await visibleOwned(api);
   const matches = [];
   for (const r of visible) {
-    if (r.parentTodoId && !parents.has(r.parentTodoId)) continue;
     const evidence: Json = {};
     for (const field of ["completedAt", "createdAt", "updatedAt", "actualDate"] as const) {
       const instant = r[field];
@@ -129,17 +99,35 @@ export async function review(api: Session, args: z.infer<typeof reviewQuery>) {
       });
   }
   matches.sort((a, b) => a.id.localeCompare(b.id));
-  const next = args.offset + args.limit;
   return {
     from: args.from,
     untilExclusive,
     timeZone: api.zone,
-    total: matches.length,
-    items: matches.slice(args.offset, next),
-    nextOffset: next < matches.length ? next : null,
+    ...windowOf(api, matches, args),
     coverage:
       "Current visible owned rows only. Creation or editing does not prove completion. No deleted history or external sources.",
   };
+}
+
+// Adding a subtask touches the parent's timestamp. Compare editable fields instead.
+function revision({ updatedAt, createdAt, ...content }: Row) {
+  return digest(content);
+}
+
+async function privateChildren(api: Session, id: string) {
+  const children = z.array(row).parse(await readSubtasks(api, id));
+  if (
+    children.some(
+      (c) =>
+        c.userId !== api.user.id ||
+        c.hidden ||
+        c.isPublic ||
+        c.hasSharedAudience !== false ||
+        c.sharedWithUserIds.length,
+    )
+  )
+    throw new Failure("EXISTING_ITEM_MISMATCH_OR_SHARED", { parent: id });
+  return children;
 }
 
 function match(rows: Row[], item: { title: string; existingId?: string }, parent?: string) {
@@ -169,7 +157,8 @@ export async function preview(api: Session, input: Week) {
     if (item.day < input.from || item.day >= until || item.day > today) throw new Failure("INVALID_WORK_DAY");
   }
   const [tasks, cats] = await Promise.all([owned(api), api.get(categories)]);
-  const known = z.array(z.object({ id: guid, name: z.string() })).parse(cats);
+  const known = z.array(z.object({ id: guid, name: z.string(), userId: guid })).parse(cats);
+  if (known.some((c) => c.userId !== api.user.id)) throw new Failure("CATEGORY_OWNER_MISMATCH");
   const steps: Step[] = [];
   const report: Json[] = [];
   const categoryIds = new Map<string, string>();
@@ -177,7 +166,8 @@ export async function preview(api: Session, input: Week) {
     item: (typeof all)[number],
     ref: string,
     current?: Row,
-    child = false,
+    parent?: string,
+    expectedParent?: string,
     category?: string,
   ) => {
     const body: Json = {};
@@ -185,7 +175,7 @@ export async function preview(api: Session, input: Week) {
       throw new Failure("WOULD_REOPEN_COMPLETED", { id: current.id });
     if (state(current?.status ?? "Todo") !== state(item.status)) {
       body.status = item.status;
-      if (!child && item.status === "Done") body.actualDate = item.day + "T00:00:00Z";
+      if (!parent && item.status === "Done") body.actualDate = item.day + "T00:00:00Z";
     }
     if (Object.keys(body).length || category)
       steps.push({
@@ -193,8 +183,9 @@ export async function preview(api: Session, input: Week) {
         ref,
         body,
         category,
-        expected: current ? digest(current) : undefined,
-        before: current?.status,
+        parent,
+        expectedParent,
+        expected: current ? revision(current) : undefined,
       });
     report.push({ ref, title: item.title, day: item.day, status: item.status, evidence: item.evidence });
   };
@@ -230,9 +221,7 @@ export async function preview(api: Session, input: Week) {
     const children = item.subtasks ?? [];
     unique(children, (c) => normalize(c.title));
     const prior =
-      existing && (children.length || item.status === "Done")
-        ? z.array(row).parse(await api.get(todos + "/" + ref + "/subtasks"))
-        : [];
+      existing && (children.length || item.status === "Done") ? await privateChildren(api, ref) : [];
     if (existing && state(existing.status) === "done" && item.status !== "Done")
       throw new Failure("WOULD_REOPEN_COMPLETED", { id: existing.id });
     if (
@@ -241,17 +230,26 @@ export async function preview(api: Session, input: Week) {
         prior.some((c) => state(c.status) !== "done" && !children.some((s) => s.existingId === c.id)))
     )
       throw new Failure("OPEN_SUBTASK", { parent: ref });
+    const expectedParent = existing ? revision(existing) : undefined;
     for (const [i, child] of children.entries()) {
       const old = match(prior, child, ref);
       const childRef = old?.id ?? ref + "-child-" + i;
-      if (!old) steps.push({ kind: "subtask", ref: childRef, parent: ref, body: { title: child.title } });
-      setStatus(child, childRef, old, true);
+      if (!old)
+        steps.push({
+          kind: "subtask",
+          ref: childRef,
+          parent: ref,
+          expectedParent,
+          body: { title: child.title },
+        });
+      setStatus(child, childRef, old, ref, expectedParent);
     }
     setStatus(
       item,
       ref,
       existing,
-      false,
+      undefined,
+      undefined,
       existing && existing.categoryId !== category ? category : undefined,
     );
   }
@@ -272,94 +270,104 @@ export async function applyWeek(api: Session, journal: Journal, input: Week, pre
   const fingerprint = { input, zone: api.zone };
   const prior = journal.lookup(api.scope, batch, fingerprint);
   if (prior) return { ...prior, replayed: true };
-  const plan = await preview(api, input);
-  if (plan.previewId !== previewId) throw new Failure("PREVIEW_CHANGED");
-  const refs = new Map<string, string>();
-  const committed: Json[] = [];
-  const resolve = (ref: string) => refs.get(ref) ?? guid.parse(ref);
-  return journal.run(api.scope, batch, fingerprint, async () => {
-    for (const [index, step] of plan.steps.entries()) {
-      const key = batch + ":" + index;
-      try {
-        const { kind, ref, category, parent } = step;
-        const path =
-          kind === "category"
-            ? categories
-            : kind === "subtask"
-              ? todos + "/" + resolve(parent!) + "/subtasks"
-              : kind === "update"
-                ? todos + "/" + resolve(ref)
-                : todos;
-        const body: Json = { ...step.body, ...(category ? { categoryId: resolve(category) } : {}) };
-        const receipt = await journal.run(api.scope, key, { path, body }, async () => {
-          if (parent) {
-            const owner = row.parse(await api.get(todos + "/" + resolve(parent)));
-            if (owner.userId !== api.user.id || !privateRoot(owner))
-              throw new Failure("PARENT_IS_NO_LONGER_PRIVATE");
-          }
-          if (kind === "update") {
-            const live = row.parse(await api.get(path));
-            if (
-              live.id !== resolve(ref) ||
-              live.userId !== api.user.id ||
-              live.hidden ||
-              live.isPublic ||
-              live.hasSharedAudience !== false ||
-              live.sharedWithUserIds.length ||
-              state(live.status) !== state(step.before ?? "Todo")
-            )
-              throw new Failure("TARGET_CHANGED");
-            if (live.parentTodoId) {
-              const root = row.parse(await api.get(todos + "/" + live.parentTodoId));
-              if (root.userId !== api.user.id || !privateRoot(root))
+  return journal.withImportLock(async () => {
+    const confirmed = journal.lookup(api.scope, batch, fingerprint);
+    if (confirmed) return { ...confirmed, replayed: true };
+    const plan = await preview(api, input);
+    if (plan.previewId !== previewId) throw new Failure("PREVIEW_CHANGED");
+    const refs = new Map<string, string>();
+    const created = new Map<string, string>();
+    const committed: { key: string; kind: string; id: string }[] = [];
+    const resolve = (ref: string) => refs.get(ref) ?? guid.parse(ref);
+    return journal.run(api.scope, batch, fingerprint, async () => {
+      for (const [index, step] of plan.steps.entries()) {
+        const key = batch + ":" + index;
+        try {
+          const { kind, ref, category, parent } = step;
+          const path =
+            kind === "category"
+              ? categories
+              : kind === "subtask"
+                ? todos + "/" + resolve(parent!) + "/subtasks"
+                : kind === "update"
+                  ? todos + "/" + resolve(ref)
+                  : todos;
+          const body: Json = { ...step.body, ...(category ? { categoryId: resolve(category) } : {}) };
+          const receipt = await journal.run(api.scope, key, { path, body }, async () => {
+            if (parent) {
+              const owner = row.parse(await api.get(todos + "/" + resolve(parent)));
+              if (owner.id !== resolve(parent) || owner.userId !== api.user.id || !privateRoot(owner))
                 throw new Failure("PARENT_IS_NO_LONGER_PRIVATE");
-            } else if (body.status === "Done") {
-              const children = z.array(row).parse(await api.get(path + "/subtasks"));
-              if (children.some((c) => state(c.status) !== "done")) throw new Failure("OPEN_SUBTASK");
+              if (revision(owner) !== (step.expectedParent ?? created.get(parent)))
+                throw new Failure("TARGET_CHANGED");
             }
-          }
-          const data = await api.write(kind === "update" ? "PUT" : "POST", path, body);
-          const id = z.object({ id: guid }).parse(data).id;
-          if (kind === "category") {
-            if (!byName(z.object({ name: z.string() }).parse(data).name, String(body.name)))
-              throw new Failure("WRITE_MISMATCH", {}, true);
-          } else {
-            const saved = row.parse(data);
-            if (
-              saved.userId !== api.user.id ||
-              saved.hidden ||
-              saved.isPublic ||
-              saved.hasSharedAudience !== false ||
-              saved.sharedWithUserIds.length ||
-              (kind === "update" && id !== resolve(ref)) ||
-              (parent && saved.parentTodoId !== resolve(parent)) ||
-              (body.status && state(saved.status) !== state(String(body.status))) ||
-              (body.title && !byName(saved.title, String(body.title))) ||
-              (category && saved.categoryId !== resolve(category))
-            )
-              throw new Failure("WRITE_MISMATCH", {}, true);
-          }
-          return { id };
-        });
-        refs.set(ref, receipt.id!);
-        committed.push({ key, kind, id: receipt.id });
-      } catch (e) {
-        const cause = e instanceof Failure ? e : new Failure("UNKNOWN_WRITE_OUTCOME", {}, true);
-        throw new Failure(
-          "BATCH_STOPPED",
-          {
-            committed,
-            failedKey: key,
-            cause: cause.code,
-            ...cause.details,
-            uncertainStep: cause.uncertain,
-            recovery:
-              "Inspect the branch and receipts. Build a fresh preview with existing IDs for the remaining work.",
-          },
-          cause.uncertain || committed.length > 0,
-        );
+            if (kind === "update") {
+              const live = row.parse(await api.get(path));
+              if (
+                live.id !== resolve(ref) ||
+                live.userId !== api.user.id ||
+                live.hidden ||
+                live.isPublic ||
+                live.hasSharedAudience !== false ||
+                live.sharedWithUserIds.length ||
+                revision(live) !== (step.expected ?? created.get(ref))
+              )
+                throw new Failure("TARGET_CHANGED");
+              if (!live.parentTodoId && body.status === "Done") {
+                const children = await privateChildren(api, live.id);
+                if (children.some((c) => state(c.status) !== "done")) throw new Failure("OPEN_SUBTASK");
+              }
+            }
+            const data = await api.write(kind === "update" ? "PUT" : "POST", path, body);
+            const id = z.object({ id: guid }).parse(data).id;
+            if (kind === "category") {
+              const saved = z.object({ name: z.string(), userId: guid }).parse(data);
+              if (saved.userId !== api.user.id || !byName(saved.name, String(body.name)))
+                throw new Failure("WRITE_MISMATCH", {}, true);
+            } else {
+              const saved = row.parse(data);
+              if (
+                saved.userId !== api.user.id ||
+                saved.hidden ||
+                saved.isPublic ||
+                saved.hasSharedAudience !== false ||
+                saved.sharedWithUserIds.length ||
+                (kind === "update" && id !== resolve(ref)) ||
+                (parent ? saved.parentTodoId !== resolve(parent) : !!saved.parentTodoId) ||
+                (body.actualDate &&
+                  saved.actualDate?.slice(0, 10) !== String(body.actualDate).slice(0, 10)) ||
+                (body.priority && saved.priority !== priorityLabels[Number(body.priority)]) ||
+                (body.description !== undefined &&
+                  (saved.description ?? "").trim() !== String(body.description).trim()) ||
+                (body.status && state(saved.status) !== state(String(body.status))) ||
+                (body.title && !byName(saved.title, String(body.title))) ||
+                (category && saved.categoryId !== resolve(category))
+              )
+                throw new Failure("WRITE_MISMATCH", {}, true);
+              if (kind !== "update") created.set(ref, revision(saved));
+            }
+            return { id, kind };
+          });
+          refs.set(ref, receipt.id!);
+          committed.push({ key, kind, id: receipt.id! });
+        } catch (e) {
+          const cause = e instanceof Failure ? e : new Failure("UNKNOWN_WRITE_OUTCOME", {}, true);
+          throw new Failure(
+            "BATCH_STOPPED",
+            {
+              committed,
+              failedKey: key,
+              cause: cause.code,
+              ...cause.details,
+              uncertainStep: cause.uncertain,
+              recovery:
+                "Inspect the branch and receipts. Build a fresh preview with existing IDs for the remaining work.",
+            },
+            cause.uncertain || committed.length > 0,
+          );
+        }
       }
-    }
-    return { count: committed.length, items: committed };
+      return { count: committed.length, items: committed };
+    });
   });
 }

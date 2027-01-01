@@ -10,4 +10,8 @@ coverage/
 *.token
 *.pfx
 *.p12
+*.dpapi*
+channel.json
+installation.json
+ready.json
 .DS_Store

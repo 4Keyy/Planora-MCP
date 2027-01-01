@@ -17,6 +17,7 @@ function required(name: string) {
 }
 
 async function start() {
+  const profile = z.enum(["standard", "review"]).parse(env.PLANORA_PROFILE ?? "standard");
   const transport = z.enum(["stdio", "http"]).parse(env.PLANORA_TRANSPORT ?? "stdio");
   const allowed = z
     .array(z.enum(permissions))
@@ -41,11 +42,12 @@ async function start() {
   const journal = new Journal(join(dir, "receipts.sqlite"));
   const tools = catalog(journal);
   if (transport === "stdio") {
-    const mcp = server(gateway, tools, allowed);
+    const mcp = server(gateway, tools, allowed, false, profile);
     mcp.onclose = () => journal.close();
-    await mcp.connect(new StdioServerTransport());
+    await mcp.connect(new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: 1_008_192 }));
   } else {
     const service = http(gateway, tools, allowed, {
+      profile,
       resource: required("MCP_RESOURCE"),
       issuer: required("MCP_ISSUER"),
       subject: required("MCP_SUBJECT"),

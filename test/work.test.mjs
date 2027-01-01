@@ -110,7 +110,7 @@ test("weekly import makes a private root, a category and steps, then closes chil
 
 test("preview detects duplicates beyond page one and rejects shared or changed targets", async (t) => {
   const { run, state } = await setup(t);
-  state.tasks = Array.from({ length: 50 }, () => task());
+  state.tasks = Array.from({ length: 100 }, () => task());
   const existing = task({ title: " SHIP ", isPublic: true });
   state.tasks.push(existing);
   await assert.rejects(run("week_preview", input), { code: "EXISTING_ID_REQUIRED" });
@@ -208,7 +208,15 @@ test("signed Dot reply binds exact Unicode bytes to current account, task and re
     ),
     true,
   );
-  state.override = (_, send) => (send({ id: randomUUID() }), true);
+  state.override = (_, send) => (
+    send({
+      id: randomUUID(),
+      todoItemId: randomUUID(),
+      authorId: user,
+      agent: { id: "planora.dot", verified: true, requestedById: user },
+    }),
+    true
+  );
   await assert.rejects(run("dot_comment", { ...args, requestId: randomUUID() }), {
     code: "DOT_ATTRIBUTION_NOT_CONFIRMED",
   });
