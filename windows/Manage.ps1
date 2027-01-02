@@ -10,6 +10,6 @@ if ($cfg.release -cnotmatch '^[a-f0-9]{32}$' -or
     throw 'Invalid MCP installation.'
 }
 $dist = Join-Path $root "releases\$($cfg.release)\dist"
-if ($Action -eq 'Status') { & $cfg.node (Join-Path $dist 'local.js') status }
-else { & $cfg.node (Join-Path $dist 'link.js') $Action.ToLowerInvariant() }
-if ($LASTEXITCODE) { throw "Planora MCP $Action failed." }
+if ($Action -eq 'Status') { & $cfg.node --disable-warning=ExperimentalWarning (Join-Path $dist 'local.js') status }
+else { & $cfg.node --disable-warning=ExperimentalWarning (Join-Path $dist 'link.js') $Action.ToLowerInvariant() }
+if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -93,7 +93,7 @@ export async function withLocal<T>(
   const info = channel.parse(JSON.parse(readFileSync(join(root, "channel.json"), "utf8")));
   if (expectedRun && info.run !== expectedRun) throw new Failure("STALE_LAUNCH");
   const socket = createConnection(pipe(root, info.id));
-  const client = new Client({ name: "planora-desktop-bridge", version: "0.2.0" });
+  const client = new Client({ name: "planora-desktop-bridge", version: "0.2.1" });
   socket.on("error", () => socket.destroy());
   socket.setTimeout(3000, () => socket.destroy());
   try {

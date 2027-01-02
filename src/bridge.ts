@@ -14,7 +14,7 @@ async function start() {
   const definitions = catalogDefinitions(catalog(schemaStore), cfg.permissions, true);
   schemaStore.close();
   const mcp = new Server(
-    { name: "planora-mcp", version: "0.2.0" },
+    { name: "planora-mcp", version: "0.2.1" },
     {
       capabilities: { tools: {} },
       instructions: serverInstructions(cfg.profile),

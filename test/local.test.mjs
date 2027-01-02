@@ -9,6 +9,7 @@ import { listenLocal, withLocal } from "../dist/pipe.js";
 import { LocalGateway, PersonalSession, provisionKeys, installed } from "../dist/local-profile.js";
 
 const windows = { skip: process.platform !== "win32" };
+const form = { email: "fixture@example.invalid", password: randomUUID() };
 function workspace(t) {
   const root = mkdtempSync(join(tmpdir(), "plm-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -91,9 +92,9 @@ test(
     };
     const client = new PersonalSession(root, request);
     await assert.rejects(client.current(), { code: "PLANORA_LINK_REQUIRED" });
-    await client.link({});
+    await client.link(form);
     assert.ok(!readFileSync(join(root, "account.dpapi"), "utf8").includes(old.refresh));
-    await assert.rejects(client.link({}), { code: "ACCOUNT_ALREADY_LINKED" });
+    await assert.rejects(client.link(form), { code: "ACCOUNT_ALREADY_LINKED" });
     const [a, b] = await Promise.all([client.current(), client.current()]);
     assert.deepEqual(a, fresh);
     assert.deepEqual(a, b);
@@ -113,7 +114,7 @@ test("a lost refresh response never causes an automatic retry", windows, async (
     claim();
     throw new Error("offline");
   });
-  await client.link({});
+  await client.link(form);
   await assert.rejects(client.current(), /offline/);
   assert.ok(!existsSync(join(root, "account.dpapi")));
   await assert.rejects(client.current(), { code: "PLANORA_LINK_REQUIRED" });

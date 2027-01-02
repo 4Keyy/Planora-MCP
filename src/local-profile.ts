@@ -95,6 +95,65 @@ const credential = z.object({
 type Credential = z.infer<typeof credential>;
 type Login = { email: string; password: string; twoFactorCode?: string };
 
+// Match Planora's Email value object and LoginCommandValidator before spending
+// a login attempt. Passwords must keep their exact whitespace and punctuation.
+export function loginEmail(value: string) {
+  const email = value.trim();
+  if (email.length > 255 || !/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(email))
+    throw new Failure("INVALID_EMAIL");
+  return email;
+}
+
+export function twoFactor(value?: string) {
+  const code = value?.trim().toUpperCase();
+  if (!code) return undefined;
+  if (!/^(?:\d{6}|[A-Z0-9]{5}-[A-Z0-9]{5})$/.test(code)) throw new Failure("INVALID_TWO_FACTOR_FORMAT");
+  return code;
+}
+
+async function signInFailure(response: Response) {
+  const status = response.status;
+  const fail = (code: string) => new Failure(code, { status });
+  // Only use known response shapes to select a local message. Never echo
+  // arbitrary service strings or infer that a particular account exists.
+  if (status === 400 || status === 401) {
+    const value = await readGatewayJson(response).catch(() => null);
+    const parsed = z
+      .object({
+        code: z.string().optional(),
+        error: z
+          .union([z.string(), z.object({ code: z.string().optional(), message: z.string().optional() })])
+          .optional(),
+        errors: z
+          .object({ Email: z.array(z.string()).optional(), TwoFactorCode: z.array(z.string()).optional() })
+          .optional(),
+      })
+      .safeParse(value);
+    const data = parsed.data;
+    const nested = typeof data?.error === "object" ? data.error : undefined;
+    const code = data?.code ?? nested?.code;
+    if (status === 401) {
+      if (code === "TWO_FACTOR_REQUIRED" || code === "LOGIN_SESSION_CHANGED") return fail(code);
+      return fail("SIGN_IN_REJECTED");
+    }
+    const message = nested?.message ?? "";
+    if (
+      data?.errors?.Email ||
+      message.includes("Email: Invalid email format") ||
+      message === "Email format is invalid"
+    )
+      return fail("INVALID_EMAIL");
+    if (data?.errors?.TwoFactorCode || message.includes("TwoFactorCode:"))
+      return fail("INVALID_TWO_FACTOR_FORMAT");
+    return fail("SIGN_IN_INPUT_INVALID");
+  }
+  await response.body?.cancel();
+  if (status === 403) return fail("SIGN_IN_FORBIDDEN");
+  if (status === 429) return fail("RATE_LIMITED");
+  if (status === 409) return fail("LOGIN_SESSION_CHANGED");
+  return fail("GATEWAY_UNAVAILABLE");
+}
+
 async function auth(
   path: "login" | "refresh" | "logout",
   body: Login | undefined,
@@ -133,6 +192,7 @@ async function auth(
     body: JSON.stringify(body ? { ...body, rememberMe: true } : {}),
   });
   if (!response.ok || response.status === 204) {
+    if (path === "login") throw await signInFailure(response);
     await response.body?.cancel();
     throw new Failure(
       response.status === 429
@@ -192,7 +252,13 @@ export class PersonalSession {
   }
   async link(login: Login) {
     if (existsSync(this.path)) throw new Failure("ACCOUNT_ALREADY_LINKED");
-    const fresh = await this.request("login", login);
+    const email = loginEmail(login.email);
+    if (!login.password.trim()) throw new Failure("PASSWORD_REQUIRED");
+    const fresh = await this.request("login", {
+      email,
+      password: login.password,
+      twoFactorCode: twoFactor(login.twoFactorCode),
+    });
     if (!fresh) throw new Failure("SIGN_IN_FAILED");
     await this.save(fresh);
   }

@@ -1,8 +1,9 @@
-import { createInterface } from "node:readline/promises";
-import { Writable } from "node:stream";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { withLocal } from "./pipe.js";
 import { Failure } from "./gateway.js";
-import { PersonalSession, configuration, home } from "./local-profile.js";
+import { PersonalSession, configuration, home, localOrigin } from "./local-profile.js";
+import { diagnostic, promptLogin } from "./sign-in.js";
 
 async function run() {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Failure("INTERACTIVE_TERMINAL_REQUIRED");
@@ -10,40 +11,22 @@ async function run() {
   const auth = new PersonalSession(home);
   if (process.argv[2] === "disconnect") {
     await auth.disconnect();
-    console.log("Planora MCP disconnected.");
+    console.log("Сеанс Planora MCP завершён.");
     return;
   }
-  await withLocal(home, (c) => c.listTools());
-  console.log("Connect a dedicated session at http://127.0.0.1:5132");
-  console.log(
-    "Permissions: " + setup.permissions.join(", ") + ". The session is protected for this Windows user.",
-  );
-  const hidden = new Writable({
-    write(_chunk, _encoding, done) {
-      done();
-    },
-  });
-  const prompts = createInterface({ input: process.stdin, output: hidden, terminal: true, historySize: 0 });
-  prompts.on("SIGINT", () => {
-    prompts.close();
-    process.exitCode = 1;
-  });
-  const read = (prompt: string) => {
-    process.stdout.write(prompt);
-    return prompts.question("");
-  };
+  if (existsSync(join(home, "account.dpapi"))) throw new Failure("ACCOUNT_ALREADY_LINKED");
   try {
-    const email = (await read("Email (hidden): ")).trim();
-    const password = await read("\nPassword (hidden): ");
-    const code = (await read("\nTwo-factor code if enabled, otherwise Enter (hidden): ")).trim();
-    if (!email || !password) throw new Failure("MISSING_SIGN_IN_DETAILS");
-    await auth.link({ email, password, twoFactorCode: code || undefined });
-    console.log("\nPlanora MCP connected. Check planora_account before writing.");
-  } finally {
-    prompts.close();
+    await withLocal(home, (c) => c.listTools());
+  } catch {
+    throw new Failure("LOCAL_SERVICE_UNAVAILABLE");
   }
+  console.log("Вход в Planora на " + localOrigin + " · " + setup.permissions.join(", "));
+  console.log("Проверь раскладку и Caps Lock. Вводи по одному полю. Ctrl+C отменяет вход.");
+  const login = await promptLogin(process.stdin, process.stdout);
+  await auth.link(login);
+  console.log("Сеанс сохранён для текущего пользователя Windows. Проверь planora_account в клиенте.");
 }
-run().catch((e) => {
-  console.error("\n" + (e instanceof Failure ? e.code : "PLANORA_SIGN_IN_UNAVAILABLE"));
+run().catch((error) => {
+  console.error(diagnostic(error));
   process.exitCode = 1;
 });

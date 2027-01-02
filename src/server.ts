@@ -103,7 +103,7 @@ export function server(
   profile: Profile = "standard",
 ) {
   const instance = new Server(
-    { name: "planora-mcp", version: "0.2.0" },
+    { name: "planora-mcp", version: "0.2.1" },
     { capabilities: { tools: {} }, instructions: serverInstructions(profile) },
   );
   const canSign = !!gateway.settings.signer;
